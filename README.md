@@ -5,9 +5,9 @@ Parameter | Implementation
 Description | Принимает base64-кодированные кадры по `MQTT` и отображает их на `OLED` дисплее `SH1106 1.3"` через `I2C`. Опционально поддерживает энкодер с кнопкой для публикации действий в топик `encoder_action/pepeunit`
 Lang | `Micropython`
 Hardware | `esp32c3`, `esp32s3`, `esp8266 (unstable)`, `SH1106 1.3"`, `KY-040`, `encoder`, `button`
-Firmware | [RELEASE-1.1.1](https://git.pepemoss.com/pepe/pepeunit/libs/pepeunit_micropython_client/-/releases/1.1.1)
+Firmware | [RELEASE-1.3.0](https://git.pepemoss.com/pepe/pepeunit/libs/pepeunit_micropython_client/-/releases/1.3.0)
 Stack | `pepeunit_micropython_client`
-Version | 1.1.1
+Version | 1.3.0
 License | AGPL v3 License
 Authors | Ivan Serebrennikov <admin@silberworks.com>
 

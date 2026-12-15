@@ -13,17 +13,25 @@ static bool valid(const sh1106_t *display)
            display->height <= SH1106_MAX_HEIGHT;
 }
 
-static bool draw(const sh1106_t *display, const uint8_t *pixels)
+static bool draw(const sh1106_t *display, const uint8_t *pixels,
+                 const sh1106_span_t spans[SH1106_MAX_PAGES])
 {
     // Co=1 for page and column commands, followed by a stream of pixel data.
-    uint8_t page[SH1106_MAX_WIDTH + 7] = {0x80, 0, 0x80, 0x02, 0x80, 0x10, 0x40};
+    uint8_t page[SH1106_MAX_WIDTH + 7] = {0x80, 0, 0x80, 0, 0x80, 0, 0x40};
     const size_t pages = (display->height + 7u) / 8u;
     for (size_t index = 0; index < pages; ++index) {
-        page[1] = 0xb0u | (uint8_t)index;
-        if (pixels) {
-            memcpy(page + 7, pixels + index * display->width, display->width);
+        const sh1106_span_t span = spans ? spans[index] : (sh1106_span_t){0, SH1106_MAX_WIDTH};
+        if (span.length == 0) {
+            continue;
         }
-        if (!display->write(display->context, page, display->width + 7u)) {
+        const uint8_t column = (uint8_t)(span.start + 2u); // Visible pixels start at column 2.
+        page[1] = 0xb0u | (uint8_t)index;
+        page[3] = column & 0x0fu;
+        page[5] = 0x10u | (column >> 4);
+        if (pixels) {
+            memcpy(page + 7, pixels + index * display->width + span.start, span.length);
+        }
+        if (!display->write(display->context, page, span.length + 7u)) {
             return false;
         }
     }
@@ -43,12 +51,33 @@ bool sh1106_init(const sh1106_t *display)
     };
     const uint8_t on[] = {0x00, 0xaf};
     return display->write(display->context, setup, sizeof(setup)) &&
-           draw(display, NULL) && display->write(display->context, on, sizeof(on));
+           draw(display, NULL, NULL) && display->write(display->context, on, sizeof(on));
 }
 
-bool sh1106_render(const sh1106_t *display, const uint8_t *pixels, size_t length)
+void sh1106_stage(const sh1106_t *display, uint8_t *snapshot, const uint8_t *pixels,
+                  bool repaint, sh1106_span_t spans[SH1106_MAX_PAGES])
 {
-    return valid(display) && pixels &&
-           length == display->width * ((display->height + 7u) / 8u) &&
-           draw(display, pixels);
+    const unsigned pages = (display->height + 7u) / 8u;
+    const unsigned width = display->width;
+    for (unsigned index = 0; index < pages; ++index) {
+        unsigned start = 0, end = width;
+        if (!repaint) {
+            while (start < end && snapshot[start] == pixels[start]) {
+                ++start;
+            }
+            while (end > start && snapshot[end - 1] == pixels[end - 1]) {
+                --end;
+            }
+        }
+        spans[index] = (sh1106_span_t){(uint8_t)start, (uint8_t)(end - start)};
+        memcpy(snapshot + start, pixels + start, end - start);
+        snapshot += width;
+        pixels += width;
+    }
+}
+
+bool sh1106_render(const sh1106_t *display, const uint8_t *snapshot,
+                   const sh1106_span_t spans[SH1106_MAX_PAGES])
+{
+    return valid(display) && draw(display, snapshot, spans);
 }

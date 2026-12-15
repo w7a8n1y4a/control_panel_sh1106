@@ -26,8 +26,7 @@
 
 #define PANEL_COMPONENT "control_panel"
 #define RETRY_DISPLAY_MS UINT32_C(2500)
-#define I2C_TIMEOUT_MS 75
-#define MAX_PENDING_STEPS 64
+#define I2C_TIMEOUT_MS 150
 
 typedef struct {
     panel_pins_t pins;
@@ -52,6 +51,7 @@ typedef struct {
     uint16_t receive_width;
     uint16_t receive_height;
     bool dirty;
+    bool repaint;
     uint8_t draw_pixels[PANEL_FRAME_MAX_BYTES];
     i2c_master_bus_handle_t bus;
     i2c_master_dev_handle_t display;
@@ -60,8 +60,9 @@ typedef struct {
     bool encoder_ready;
     int encoder_clk;
     int encoder_dt;
-    int steps;
-    uint8_t quadrature;
+    int encoder_button;
+    panel_encoder_options_t encoder_options;
+    panel_encoder_rotation_t rotation;
     panel_encoder_t encoder;
 } panel_app_t;
 
@@ -174,9 +175,12 @@ static bool read_settings(pu_client_t *client, panel_settings_t *settings)
     return true;
 }
 
+static void scan_encoder(panel_app_t *app);
+
 static bool display_write(void *context, const uint8_t *bytes, size_t length)
 {
     panel_app_t *app = context;
+    scan_encoder(app);
     return i2c_master_transmit(app->display, bytes, length, I2C_TIMEOUT_MS) == ESP_OK;
 }
 
@@ -219,6 +223,7 @@ static esp_err_t display_start(panel_app_t *app, const panel_settings_t *setting
     if (err == ESP_OK) {
         const sh1106_t driver = display_driver(app, settings);
         err = sh1106_init(&driver) ? ESP_OK : ESP_FAIL;
+        app->repaint = true;
     }
     if (err != ESP_OK) {
         display_stop(app);
@@ -230,11 +235,8 @@ static void encoder_edge(void *context)
 {
     panel_app_t *app = context;
     portENTER_CRITICAL_ISR(&app->gpio_lock);
-    const int step = panel_encoder_transition(&app->quadrature, gpio_get_level(app->encoder_clk),
-                                              gpio_get_level(app->encoder_dt));
-    if (app->steps + step <= MAX_PENDING_STEPS && app->steps + step >= -MAX_PENDING_STEPS) {
-        app->steps += step;
-    }
+    panel_encoder_rotation_edge(&app->rotation, gpio_get_level(app->encoder_clk),
+                                gpio_get_level(app->encoder_dt));
     portEXIT_CRITICAL_ISR(&app->gpio_lock);
 }
 
@@ -270,8 +272,12 @@ static esp_err_t encoder_start(panel_app_t *app, const panel_settings_t *setting
     }
     app->encoder_clk = pins->clk;
     app->encoder_dt = pins->dt;
-    app->steps = 0;
-    app->quadrature = (gpio_get_level(pins->clk) << 1) | gpio_get_level(pins->dt);
+    app->encoder_button = pins->button;
+    app->encoder_options = settings->encoder;
+    app->rotation = (panel_encoder_rotation_t){
+        .phase = (gpio_get_level(pins->clk) << 1) | gpio_get_level(pins->dt),
+        .steps_per_detent = (uint8_t)settings->encoder.steps_per_detent,
+    };
     panel_encoder_init(&app->encoder, gpio_get_level(pins->button) == 0, now_ms());
     app->encoder_ready = true;
     err = gpio_isr_handler_add(pins->clk, encoder_edge, app);
@@ -296,6 +302,19 @@ static void emit_action(void *context, const char *action)
     if (pu_client_is_connected(app->client)) {
         (void)xQueueSend(app->actions, &action, 0);
     }
+}
+
+static void scan_encoder(panel_app_t *app)
+{
+    if (!app->encoder_ready) {
+        return;
+    }
+    portENTER_CRITICAL(&app->gpio_lock);
+    const panel_encoder_turns_t turns = app->rotation.turns;
+    app->rotation.turns = (panel_encoder_turns_t){0};
+    portEXIT_CRITICAL(&app->gpio_lock);
+    panel_encoder_poll(&app->encoder, &app->encoder_options, turns,
+                       gpio_get_level(app->encoder_button) == 0, now_ms(), emit_action, app);
 }
 
 static void publish_actions(void *context)
@@ -361,12 +380,14 @@ static void on_input(pu_client_t *client, const char *key, const char *topic,
     }
 }
 
-static bool next_frame(panel_app_t *app, size_t length)
+static bool next_frame(panel_app_t *app, const sh1106_t *display,
+                       sh1106_span_t spans[SH1106_MAX_PAGES])
 {
     xSemaphoreTake(app->frame_lock, portMAX_DELAY);
     const bool ready = app->dirty;
     if (ready) {
-        memcpy(app->draw_pixels, app->frame.pixels, length);
+        sh1106_stage(display, app->draw_pixels, app->frame.pixels, app->repaint, spans);
+        app->repaint = false;
         app->dirty = false;
     }
     xSemaphoreGive(app->frame_lock);
@@ -456,14 +477,7 @@ static void run_panel(panel_app_t *app)
             xQueueReset(app->actions);
         }
         was_connected = connected;
-        if (app->encoder_ready) {
-            portENTER_CRITICAL(&app->gpio_lock);
-            const int steps = app->steps;
-            app->steps = 0;
-            portEXIT_CRITICAL(&app->gpio_lock);
-            panel_encoder_poll(&app->encoder, &config.encoder, steps,
-                               gpio_get_level(config.pins.button) == 0, now, emit_action, app);
-        }
+        scan_encoder(app);
         if (!app->display && config.width && (int32_t)(now - next_display) >= 0) {
             next_display = now + RETRY_DISPLAY_MS;
             if (display_start(app, &config) == ESP_OK) {
@@ -471,15 +485,15 @@ static void run_panel(panel_app_t *app)
             }
         }
         if (app->display) {
-            const size_t length = config.width * ((config.height + 7u) / 8u);
-            if (next_frame(app, length)) {
-                const sh1106_t driver = display_driver(app, &config);
-                if (!sh1106_render(&driver, app->draw_pixels, length)) {
+            const sh1106_t driver = display_driver(app, &config);
+            sh1106_span_t spans[SH1106_MAX_PAGES];
+            if (next_frame(app, &driver, spans)) {
+                if (!sh1106_render(&driver, app->draw_pixels, spans)) {
                     panel_log(app->client, PU_LOG_ERROR, "I2C transfer failed; retrying display");
                     display_stop(app);
                     next_display = now_ms() + RETRY_DISPLAY_MS;
                     xSemaphoreTake(app->frame_lock, portMAX_DELAY);
-                    app->dirty = true;
+                    app->dirty = app->frame.initialized;
                     xSemaphoreGive(app->frame_lock);
                 }
             }
@@ -512,7 +526,7 @@ void app_main(void)
     }
     app.task = xTaskGetCurrentTaskHandle();
     app.frame_lock = xSemaphoreCreateMutex();
-    app.actions = xQueueCreate(8, sizeof(const char *));
+    app.actions = xQueueCreate(PANEL_ENCODER_ACTION_QUEUE, sizeof(const char *));
     if (!app.frame_lock || !app.actions) {
         panel_log(NULL, PU_LOG_CRITICAL, "Could not allocate panel synchronization");
         if (app.frame_lock) {

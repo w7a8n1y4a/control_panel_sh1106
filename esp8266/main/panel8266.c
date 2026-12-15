@@ -22,8 +22,7 @@ static panel_frame_t picture;
 static bool online;
 
 static uint32_t clk_mask, dt_mask;
-static volatile uint8_t phase;
-static volatile int pending_steps;
+static volatile panel_encoder_rotation_t rotation;
 
 /* The RTOS SDK provides this ROM-compatible hook in system_api.c. */
 extern void ets_update_cpu_frequency(uint32_t ticks_per_us);
@@ -37,19 +36,10 @@ static void IRAM_ATTR encoder_edge(void *unused)
 {
     (void)unused;
     uint32_t inputs = GPIO_REG_READ(GPIO_IN_ADDRESS);
-    uint8_t next = ((inputs & clk_mask) != 0) << 1 | ((inputs & dt_mask) != 0);
-    uint8_t previous = phase;
-    phase = next;
-    uint8_t changed = next ^ previous;
-    if (changed == 1 || changed == 2) {
-        bool equal = previous == 0 || previous == 3;
-        int direction = (changed == 2) == equal ? 1 : -1;
-        int steps = pending_steps + direction;
-        if (steps >= -64 && steps <= 64) pending_steps = steps;
-    }
+    panel_encoder_rotation_edge(&rotation, inputs & clk_mask, inputs & dt_mask);
 }
 
-static bool encoder_open(const panel_pins_t *pins)
+static bool encoder_open(const panel_pins_t *pins, uint8_t steps_per_detent)
 {
     gpio_config_t inputs = {
         .pin_bit_mask = (1u << pins->clk) | (1u << pins->dt) | (1u << pins->button),
@@ -62,8 +52,10 @@ static bool encoder_open(const panel_pins_t *pins)
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return false;
     clk_mask = 1u << pins->clk;
     dt_mask = 1u << pins->dt;
-    phase = gpio_get_level(pins->clk) << 1 | gpio_get_level(pins->dt);
-    pending_steps = 0;
+    rotation = (panel_encoder_rotation_t){
+        .phase = (gpio_get_level(pins->clk) << 1) | gpio_get_level(pins->dt),
+        .steps_per_detent = steps_per_detent,
+    };
     if (gpio_isr_handler_add(pins->clk, encoder_edge, NULL) != ESP_OK) return false;
     if (gpio_isr_handler_add(pins->dt, encoder_edge, NULL) != ESP_OK ||
         gpio_set_intr_type(pins->clk, GPIO_INTR_ANYEDGE) != ESP_OK ||
@@ -87,11 +79,27 @@ static void emit_action(void *unused, const char *action)
 static void scan_encoder(const panel8266_settings_t *config, panel_encoder_t *encoder, uint32_t time)
 {
     portENTER_CRITICAL();
-    int steps = pending_steps;
-    pending_steps = 0;
+    const panel_encoder_turns_t turns = rotation.turns;
+    rotation.turns = (panel_encoder_turns_t){0};
     portEXIT_CRITICAL();
-    panel_encoder_poll(encoder, &config->encoder, steps,
+    panel_encoder_poll(encoder, &config->encoder, turns,
                        !gpio_get_level(config->pins.button), time, emit_action, NULL);
+}
+
+typedef struct {
+    soft_i2c_t bus;
+    const panel8266_settings_t *config;
+    panel_encoder_t *encoder;
+    bool encoder_ready;
+} panel_display_t;
+
+static bool display_write(void *context, const uint8_t *bytes, size_t length)
+{
+    panel_display_t *display = context;
+    if (display->encoder_ready) {
+        scan_encoder(display->config, display->encoder, now_ms());
+    }
+    return soft_i2c_write(&display->bus, bytes, length);
 }
 
 static void panel_task(void *unused)
@@ -100,25 +108,28 @@ static void panel_task(void *unused)
     uint8_t pixels[PANEL_FRAME_MAX_BYTES];
     panel8266_settings_t config = {0};
     panel_encoder_t encoder;
-    soft_i2c_t bus;
-    sh1106_t display = {.write = soft_i2c_write, .context = &bus};
+    panel_display_t transport = {.config = &config, .encoder = &encoder};
+    sh1106_t display = {.write = display_write, .context = &transport};
+    sh1106_span_t spans[SH1106_MAX_PAGES];
     unsigned configured = 0, rendered = 0;
     uint32_t retry_at = 0;
-    bool encoder_ready = false, bus_ready = false, display_ready = false;
+    bool bus_ready = false, display_ready = false, repaint = true;
     for (;;) {
         uint32_t time = now_ms();
         panel8266_settings_t next;
         xSemaphoreTake(lock, portMAX_DELAY);
         unsigned revision = config_revision;
         if (revision != configured) next = requested;
-        const size_t size = (size_t)config.width * ((config.height + 7u) / 8u);
         bool pending = revision == configured && picture.initialized && rendered != picture_revision;
         unsigned snapshot = picture_revision;
-        if (pending && display_ready) memcpy(pixels, picture.pixels, size);
+        if (pending && display_ready) {
+            sh1106_stage(&display, pixels, picture.pixels, repaint, spans);
+            repaint = false;
+        }
         xSemaphoreGive(lock);
 
         if (revision != configured) {
-            if (encoder_ready) {
+            if (transport.encoder_ready) {
                 gpio_isr_handler_remove(config.pins.clk);
                 gpio_isr_handler_remove(config.pins.dt);
             }
@@ -128,34 +139,39 @@ static void panel_task(void *unused)
             rtc_clk_cpu_freq_set(config.cpu_hz == 160000000 ? RTC_CPU_FREQ_160M : RTC_CPU_FREQ_80M);
             ets_update_cpu_frequency(config.cpu_hz / 1000000u);
             portEXIT_CRITICAL();
-            bus_ready = soft_i2c_configure(&bus, config.pins.scl, config.pins.sda, config.cpu_hz,
-                                          config.i2c_hz, config.address);
+            bus_ready = soft_i2c_configure(&transport.bus, config.pins.scl, config.pins.sda,
+                                          config.cpu_hz, config.i2c_hz, config.address);
             display.width = config.width;
             display.height = config.height;
             display_ready = false;
             retry_at = time;
-            encoder_ready = config.encoder_enabled && encoder_open(&config.pins);
-            if (encoder_ready) {
+            transport.encoder_ready = config.encoder_enabled &&
+                encoder_open(&config.pins, (uint8_t)config.encoder.steps_per_detent);
+            if (transport.encoder_ready) {
                 panel_encoder_init(&encoder, !gpio_get_level(config.pins.button), time);
             } else if (config.encoder_enabled) {
                 pu8266_log(PU8266_LOG_ERROR, "encoder", "GPIO initialization failed");
             }
         }
 
-        if (encoder_ready) scan_encoder(&config, &encoder, time);
+        if (transport.encoder_ready) scan_encoder(&config, &encoder, time);
         if (!display_ready && bus_ready && (int32_t)(time - retry_at) >= 0) {
             display_ready = sh1106_init(&display);
+            repaint = true;
             if (display_ready) pu8266_log(PU8266_LOG_INFO, "display", "SH1106 ready");
             else pu8266_log(PU8266_LOG_DEBUG, "display", "No response at I2C address 0x%02x", config.address);
             retry_at = time + 1000;
         } else if (display_ready && pending) {
-            if (sh1106_render(&display, pixels, size)) {
+            if (sh1106_render(&display, pixels, spans)) {
                 rendered = snapshot;
             } else {
                 display_ready = false;
                 retry_at = time + 1000;
                 pu8266_log(PU8266_LOG_WARNING, "display", "I2C transfer failed; retrying display setup");
             }
+            // Bit-banged I2C occupies this core. Leave a scheduling slot for
+            // MQTT and local action publication even under continuous input.
+            vTaskDelay(1);
         }
         (void)ulTaskNotifyTake(pdTRUE, 1);
     }
@@ -164,7 +180,7 @@ static void panel_task(void *unused)
 esp_err_t panel8266_start(const panel8266_settings_t *initial, TaskHandle_t output_task)
 {
     lock = xSemaphoreCreateMutex();
-    actions = xQueueCreate(8, sizeof(const char *));
+    actions = xQueueCreate(PANEL_ENCODER_ACTION_QUEUE, sizeof(const char *));
     if (lock && actions) {
         requested = *initial;
         config_revision = 1;

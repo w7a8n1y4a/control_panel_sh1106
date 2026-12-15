@@ -188,10 +188,16 @@ static esp_err_t start_wifi(void)
         (err = esp_wifi_init(&init)) != ESP_OK ||
         (err = esp_wifi_set_storage(WIFI_STORAGE_RAM)) != ESP_OK ||
         (err = esp_wifi_set_mode(WIFI_MODE_STA)) != ESP_OK ||
-        (err = wifi_configure(&settings)) != ESP_OK) {
+        (err = wifi_configure(&settings)) != ESP_OK ||
+        (err = esp_wifi_start()) != ESP_OK) {
         return err;
     }
-    return esp_wifi_start();
+    err = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (err != ESP_OK) {
+        pu8266_log(PU8266_LOG_WARNING, "wifi", "Could not disable modem sleep: %s",
+                   esp_err_to_name(err));
+    }
+    return ESP_OK;
 }
 
 static topic_t input_topic(const char *address, int length)
@@ -222,13 +228,18 @@ static void mqtt_data(esp_mqtt_event_handle_t event)
 
         topic_t topic = input_topic(event->topic, event->topic_len);
         if (topic == TOPIC_COUNT) return;
-        pu8266_log(PU8266_LOG_DEBUG, "mqtt", "Input received: %s (%d bytes)",
-                   names[topic], event->total_data_len);
         if (event->total_data_len <= 0) return;
         size_t length = (size_t)event->total_data_len;
         if (topic == TOPIC_FRAME) {
-            if (frame_packet && length <= PANEL_FRAME_PACKET_MAX) frame_length = length;
+            if (length > PANEL_FRAME_PACKET_MAX) return;
+            if (event->data_len == event->total_data_len && event->data) {
+                panel8266_receive((const uint8_t *)event->data, length);
+                return;
+            }
+            if (frame_packet) frame_length = length;
         } else if (length <= (topic == TOPIC_UPDATE ? OTA_COMMAND_MAX : 256)) {
+            pu8266_log(PU8266_LOG_DEBUG, "mqtt", "Input received: %s (%d bytes)",
+                       names[topic], event->total_data_len);
             fragment = malloc(sizeof(*fragment) + length + 1);
             if (fragment != NULL) {
                 *fragment = (message_t){.topic = topic, .length = length};
@@ -246,7 +257,7 @@ static void mqtt_data(esp_mqtt_event_handle_t event)
         if (event->data_len) memcpy(frame_packet + frame_received, event->data, event->data_len);
         frame_received += event->data_len;
         if (frame_received == frame_length) {
-            if (broker_ready()) panel8266_receive(frame_packet, frame_length);
+            if (broker_attached()) panel8266_receive(frame_packet, frame_length);
             frame_length = 0;
         }
         return;

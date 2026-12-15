@@ -9,16 +9,23 @@
 #include "esp_timer.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "panel_playout.h"
 #include "pu8266_log.h"
 #include "sh1106.h"
 #include "soft_i2c.h"
+
+#define STREAM_REPORT_MS UINT32_C(10000)
 
 static SemaphoreHandle_t lock;
 static QueueHandle_t actions;
 static TaskHandle_t worker, publisher;
 static panel8266_settings_t requested;
-static unsigned config_revision, picture_revision;
+static unsigned config_revision;
 static panel_frame_t picture;
+static bool picture_pending;
+static panel_input_stats_t input_stats;
+static volatile unsigned busy_frames;
+static uint64_t last_frame_at;
 static bool online;
 
 static uint32_t clk_mask, dt_mask;
@@ -102,6 +109,31 @@ static bool display_write(void *context, const uint8_t *bytes, size_t length)
     return soft_i2c_write(&display->bus, bytes, length);
 }
 
+static void wake_display(void *context)
+{
+    xTaskNotifyGive((TaskHandle_t)context);
+}
+
+static void report_stream(panel_output_stats_t *output)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    const panel_input_stats_t input = input_stats;
+    input_stats = (panel_input_stats_t){0};
+    xSemaphoreGive(lock);
+    portENTER_CRITICAL();
+    const unsigned busy = busy_frames;
+    busy_frames = 0;
+    portEXIT_CRITICAL();
+    if (input.accepted || input.rejected || busy || output->painted || output->failed) {
+        pu8266_log(PU8266_LOG_DEBUG, "display",
+                   "Stream accepted=%u rejected=%u busy=%u skipped=%u replaced=%u gap=%ums",
+                   input.accepted, input.rejected, busy, input.skipped, input.replaced, input.max_gap_ms);
+        pu8266_log(PU8266_LOG_DEBUG, "display", "Painted=%u unchanged=%u failed=%u max=%uus",
+                   output->painted, output->unchanged, output->failed, output->max_draw_us);
+    }
+    *output = (panel_output_stats_t){0};
+}
+
 static void panel_task(void *unused)
 {
     (void)unused;
@@ -111,8 +143,16 @@ static void panel_task(void *unused)
     panel_display_t transport = {.config = &config, .encoder = &encoder};
     sh1106_t display = {.write = display_write, .context = &transport};
     sh1106_span_t spans[SH1106_MAX_PAGES];
-    unsigned configured = 0, rendered = 0;
+    panel_playout_t playout = {0};
+    panel_output_stats_t output = {0};
+    esp_timer_handle_t wake = NULL;
+    const esp_timer_create_args_t timer = {
+        .callback = wake_display, .arg = xTaskGetCurrentTaskHandle(), .name = "panel_wake",
+    };
+    if (esp_timer_create(&timer, &wake) != ESP_OK) wake = NULL;
+    unsigned configured = 0;
     uint32_t retry_at = 0;
+    uint32_t next_report = now_ms() + STREAM_REPORT_MS;
     bool bus_ready = false, display_ready = false, repaint = true;
     for (;;) {
         uint32_t time = now_ms();
@@ -120,11 +160,19 @@ static void panel_task(void *unused)
         xSemaphoreTake(lock, portMAX_DELAY);
         unsigned revision = config_revision;
         if (revision != configured) next = requested;
-        bool pending = revision == configured && picture.initialized && rendered != picture_revision;
-        unsigned snapshot = picture_revision;
+        const bool pending = revision == configured && picture_pending;
+        uint32_t wait_us = 0;
+        bool draw = false;
         if (pending && display_ready) {
-            sh1106_stage(&display, pixels, picture.pixels, repaint, spans);
-            repaint = false;
+            const uint64_t now = (uint64_t)esp_timer_get_time();
+            wait_us = panel_playout_wait(&playout, &picture, last_frame_at, now);
+            if (!wait_us) {
+                sh1106_stage(&display, pixels, picture.pixels, repaint, spans);
+                panel_playout_start(&playout, &picture, now);
+                repaint = false;
+                picture_pending = false;
+                draw = true;
+            }
         }
         xSemaphoreGive(lock);
 
@@ -135,6 +183,7 @@ static void panel_task(void *unused)
             }
             config = next;
             configured = revision;
+            playout = (panel_playout_t){0};
             portENTER_CRITICAL();
             rtc_clk_cpu_freq_set(config.cpu_hz == 160000000 ? RTC_CPU_FREQ_160M : RTC_CPU_FREQ_80M);
             ets_update_cpu_frequency(config.cpu_hz / 1000000u);
@@ -161,19 +210,41 @@ static void panel_task(void *unused)
             if (display_ready) pu8266_log(PU8266_LOG_INFO, "display", "SH1106 ready");
             else pu8266_log(PU8266_LOG_DEBUG, "display", "No response at I2C address 0x%02x", config.address);
             retry_at = time + 1000;
-        } else if (display_ready && pending) {
-            if (sh1106_render(&display, pixels, spans)) {
-                rendered = snapshot;
+        } else if (draw) {
+            const bool changed = panel_display_changed(spans, display.height);
+            const uint64_t started = (uint64_t)esp_timer_get_time();
+            if (!changed) {
+                ++output.unchanged;
+            } else if (sh1106_render(&display, pixels, spans)) {
+                ++output.painted;
             } else {
+                ++output.failed;
                 display_ready = false;
                 retry_at = time + 1000;
+                xSemaphoreTake(lock, portMAX_DELAY);
+                picture_pending = picture.initialized;
+                xSemaphoreGive(lock);
                 pu8266_log(PU8266_LOG_WARNING, "display", "I2C transfer failed; retrying display setup");
             }
-            // Bit-banged I2C occupies this core. Leave a scheduling slot for
-            // MQTT and local action publication even under continuous input.
-            vTaskDelay(1);
+            const uint64_t finished = (uint64_t)esp_timer_get_time();
+            const unsigned elapsed = (unsigned)(finished - started);
+            if (elapsed > output.max_draw_us) output.max_draw_us = elapsed;
+            /* Leave time for MQTT even if bit-banged I2C took the whole slot. */
+            if (finished >= playout.next_at) vTaskDelay(1);
+        }
+        if ((int32_t)(time - next_report) >= 0) {
+            report_stream(&output);
+            next_report = time + STREAM_REPORT_MS;
+        }
+        bool armed = false;
+        if (wait_us && wake) {
+            const uint64_t now = (uint64_t)esp_timer_get_time();
+            if (playout.next_at <= now) continue;
+            const uint64_t delay = playout.next_at - now;
+            if (delay < 10000) armed = esp_timer_start_once(wake, delay) == ESP_OK;
         }
         (void)ulTaskNotifyTake(pdTRUE, 1);
+        if (armed) (void)esp_timer_stop(wake);
     }
 }
 
@@ -199,6 +270,7 @@ void panel8266_configure(const panel8266_settings_t *next)
         requested = *next;
         ++config_revision;
         panel_frame_invalidate(&picture);
+        picture_pending = false;
         xTaskNotifyGive(worker);
     }
     xSemaphoreGive(lock);
@@ -216,18 +288,33 @@ void panel8266_disconnect(void)
     xSemaphoreTake(lock, portMAX_DELAY);
     online = false;
     panel_frame_invalidate(&picture);
+    picture_pending = false;
     xQueueReset(actions);
     xSemaphoreGive(lock);
 }
 
 void panel8266_receive(const uint8_t *packet, size_t length)
 {
-    xSemaphoreTake(lock, portMAX_DELAY);
-    if (panel_frame_receive(&picture, requested.width, requested.height, packet, length)) {
-        ++picture_revision;
-        xTaskNotifyGive(worker);
+    if (xSemaphoreTake(lock, 0) != pdTRUE) {
+        portENTER_CRITICAL();
+        ++busy_frames;
+        portEXIT_CRITICAL();
+        return;
+    }
+    const uint32_t prior_stream = picture.initialized ? picture.stream : 0;
+    const uint32_t prior_sequence = picture.sequence;
+    const bool accepted = panel_frame_receive(&picture, requested.width, requested.height, packet, length);
+    if (accepted) {
+        const uint64_t now = (uint64_t)esp_timer_get_time();
+        panel_input_accepted(&input_stats, &picture, prior_stream, prior_sequence,
+                             picture_pending, (uint32_t)((now - last_frame_at) / 1000u));
+        last_frame_at = now;
+        picture_pending = true;
+    } else {
+        ++input_stats.rejected;
     }
     xSemaphoreGive(lock);
+    if (accepted) xTaskNotifyGive(worker);
 }
 
 const char *panel8266_next_action(void)

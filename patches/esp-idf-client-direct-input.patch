@@ -1,0 +1,283 @@
+--- a/include/pu_client.h
++++ b/include/pu_client.h
+@@ -126,6 +126,15 @@
+   pu_log_level_t minimum_log_level;
+ 
+   pu_callbacks_t callbacks;
++
++  /* Select one custom input by its io_topics.yml name. Set both fields. */
++  const char *direct_input_key;
++  /* Runs on the MQTT task for complete, unretained packets on this input.
++   * The address and payload are valid only until the callback returns.
++   * Use callbacks.context. Return promptly without SDK calls, I/O or waits. */
++  pu_input_callback_t on_direct_input;
++  /* Set WIFI_PS_NONE when the SDK manages station Wi-Fi. */
++  bool wifi_disable_power_save;
+ } pu_client_config_t;
+ 
+ #define PU_CLIENT_CONFIG_DEFAULT()                                             \
+--- a/src/pu_client.c
++++ b/src/pu_client.c
+@@ -29,11 +29,14 @@
+   client->log_key = copy_string(client->config.log_key);
+   client->sntp_server = copy_string(client->config.sntp_server);
+   client->log_file_path = copy_string(client->config.log_file_path);
++  client->direct_input_key = copy_string(client->config.direct_input_key);
+   if (client->nvs_partition == NULL || client->nvs_namespace == NULL ||
+       client->env_key == NULL || client->schema_key == NULL ||
+       client->log_key == NULL || client->sntp_server == NULL ||
+       (client->config.log_file_path != NULL &&
+-       client->log_file_path == NULL)) {
++       client->log_file_path == NULL) ||
++      (client->config.direct_input_key != NULL &&
++       client->direct_input_key == NULL)) {
+     return ESP_ERR_NO_MEM;
+   }
+   client->config.nvs_partition = client->nvs_partition;
+@@ -43,6 +46,7 @@
+   client->config.log_key = client->log_key;
+   client->config.sntp_server = client->sntp_server;
+   client->config.log_file_path = client->log_file_path;
++  client->config.direct_input_key = client->direct_input_key;
+   return ESP_OK;
+ }
+ 
+@@ -71,6 +75,11 @@
+       (config->storage.load == NULL || config->storage.save == NULL)) {
+     return ESP_ERR_INVALID_ARG;
+   }
++  if ((config->direct_input_key != NULL || config->on_direct_input != NULL) &&
++      (config->on_direct_input == NULL ||
++       !pu_mqtt_is_custom_input_key(config->direct_input_key))) {
++    return ESP_ERR_INVALID_ARG;
++  }
+ #ifndef CONFIG_PU_ALLOW_INSECURE_TRANSPORT
+   if (config->allow_plain_http || config->skip_tls_verification) {
+     return ESP_ERR_NOT_SUPPORTED;
+@@ -94,6 +103,7 @@
+     return ESP_ERR_NO_MEM;
+   }
+   client->config = *config;
++  client->direct_input_lock = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
+   atomic_init(&client->connection_state, PU_CONNECTION_STOPPED);
+   atomic_init(&client->started, false);
+   atomic_init(&client->stopping, false);
+@@ -137,6 +147,7 @@
+   }
+   err = pu_load_documents(client);
+   if (err == ESP_OK) {
++    pu_mqtt_set_direct_input(client);
+     err = pu_parse_runtime_settings(client);
+   }
+   if (err == ESP_OK) {
+@@ -526,6 +537,7 @@
+     xSemaphoreTake(client->config_mutex, portMAX_DELAY);
+     cJSON *failed = client->schema;
+     client->schema = previous;
++    pu_mqtt_set_direct_input(client);
+     xSemaphoreGive(client->config_mutex);
+     cJSON_Delete(failed);
+     atomic_store(&client->mqtt_resubscribe_pending, true);
+@@ -800,6 +812,7 @@
+   free(client->log_key);
+   free(client->sntp_server);
+   free(client->log_file_path);
++  free(client->direct_input_key);
+   free(client);
+ }
+ 
+--- a/src/pu_internal.h
++++ b/src/pu_internal.h
+@@ -27,6 +27,8 @@
+ #define PU_WORKER_DONE_BITS                                                    \
+   (PU_EVENT_COMMAND_DONE | PU_EVENT_STATE_DONE | PU_EVENT_WIFI_DONE)
+ 
++#define PU_DIRECT_INPUT_TOPIC_CAPACITY (128 + 1 + 36 + 1)
++
+ typedef enum {
+   PU_COMMAND_UPDATE,
+   PU_COMMAND_ENV_UPDATE,
+@@ -56,6 +58,7 @@
+   uint8_t *data;
+   size_t total;
+   size_t received;
++  bool retained;
+   bool rejected;
+ } pu_mqtt_message_t;
+ 
+@@ -86,6 +89,10 @@
+   char *log_key;
+   char *sntp_server;
+   char *log_file_path;
++  char *direct_input_key;
++  portMUX_TYPE direct_input_lock;
++  char direct_input_topic[PU_DIRECT_INPUT_TOPIC_CAPACITY];
++  size_t direct_input_topic_length;
+ 
+   cJSON *env;
+   cJSON *schema;
+@@ -190,6 +197,8 @@
+ esp_err_t pu_mqtt_recycle(pu_client_t *client);
+ bool pu_mqtt_is_active(pu_client_t *client);
+ esp_err_t pu_mqtt_resubscribe(pu_client_t *client);
++bool pu_mqtt_is_custom_input_key(const char *key);
++void pu_mqtt_set_direct_input(pu_client_t *client);
+ esp_err_t pu_mqtt_dispatch(pu_client_t *client, pu_command_t *message);
+ esp_err_t pu_handle_command(pu_client_t *client, const pu_command_t *message);
+ esp_err_t pu_mqtt_publish_direct(pu_client_t *client, const char *topic,
+--- a/src/pu_network.c
++++ b/src/pu_network.c
+@@ -423,6 +423,66 @@
+   return true;
+ }
+ 
++bool pu_mqtt_is_custom_input_key(const char *key) {
++  pu_command_type_t type;
++  return key != NULL && key[0] != '\0' && !command_from_key(key, &type) &&
++         key[strspn(key, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
++                         "0123456789_.-")] == '\0';
++}
++
++void pu_mqtt_set_direct_input(pu_client_t *client) {
++  if (client->config.direct_input_key == NULL) {
++    return;
++  }
++  const cJSON *inputs = cJSON_GetObjectItemCaseSensitive(client->schema, "input");
++  const cJSON *target = cJSON_GetObjectItemCaseSensitive(
++      inputs, client->config.direct_input_key);
++  const char *address = pu_topic_address(target);
++  size_t length = address == NULL ? 0 : strlen(address);
++  if (length >= sizeof(client->direct_input_topic)) {
++    length = 0;
++  }
++  const cJSON *entry = NULL;
++  cJSON_ArrayForEach(entry, inputs) {
++    const char *other = pu_topic_address(entry);
++    if (length > 0 && entry != target && other != NULL &&
++        strcmp(other, address) == 0) {
++      length = 0;
++      break;
++    }
++  }
++  portENTER_CRITICAL(&client->direct_input_lock);
++  if (length > 0) {
++    memcpy(client->direct_input_topic, address, length);
++  }
++  client->direct_input_topic[length] = '\0';
++  client->direct_input_topic_length = length;
++  portEXIT_CRITICAL(&client->direct_input_lock);
++}
++
++static bool dispatch_direct_input(pu_client_t *client, const char *topic,
++                                  size_t topic_length, const uint8_t *payload,
++                                  size_t length, bool retained) {
++  if (client->config.on_direct_input == NULL) {
++    return false;
++  }
++  portENTER_CRITICAL(&client->direct_input_lock);
++  bool matches = topic_length > 0 &&
++                 client->direct_input_topic_length == topic_length &&
++                 memcmp(client->direct_input_topic, topic, topic_length) == 0;
++  portEXIT_CRITICAL(&client->direct_input_lock);
++  if (matches && !retained && !atomic_load(&client->stopping) &&
++      atomic_load(&client->mqtt_session_up)) {
++    char address[PU_DIRECT_INPUT_TOPIC_CAPACITY];
++    memcpy(address, topic, topic_length);
++    address[topic_length] = '\0';
++    client->config.on_direct_input(client, client->config.direct_input_key,
++                                   address, payload, length,
++                                   client->config.callbacks.context);
++  }
++  return matches;
++}
++
+ esp_err_t pu_mqtt_dispatch(pu_client_t *client, pu_command_t *message) {
+   char *key = mqtt_topic_key(client, message->topic, PU_SEARCH_SCOPE_INPUT);
+   const uint8_t *data = (const uint8_t *)message->payload;
+@@ -432,6 +492,11 @@
+                      ESP_ERR_NOT_FOUND);
+     return ESP_OK;
+   }
++  if (client->config.direct_input_key != NULL &&
++      strcmp(key, client->config.direct_input_key) == 0) {
++    free(key);
++    return ESP_OK;
++  }
+   log_mqtt_message(client, "RX", key, message->topic, data, length, ESP_OK);
+   pu_command_type_t type;
+   esp_err_t err = ESP_OK;
+@@ -454,6 +519,7 @@
+   esp_mqtt_event_handle_t event = event_data;
+   client->mqtt_event_task = xTaskGetCurrentTaskHandle();
+   if (id == MQTT_EVENT_CONNECTED) {
++    reset_message(&client->mqtt_message);
+     atomic_fetch_add(&client->mqtt_generation, 1);
+     atomic_store(&client->mqtt_session_up, true);
+     atomic_store(&client->connection_state, PU_CONNECTION_CONNECTING);
+@@ -481,19 +547,29 @@
+     if (event->current_data_offset == 0) {
+       reset_message(message);
+       if (event->topic == NULL || event->topic_len <= 0 ||
++          memchr(event->topic, '\0', (size_t)event->topic_len) != NULL ||
+           event->total_data_len < 0 ||
+           (size_t)event->total_data_len >
+               client->config.mqtt_max_message_bytes) {
+         message->rejected = true;
+         goto done;
+       }
++      if (event->data_len == event->total_data_len &&
++          (event->data_len == 0 || event->data != NULL) &&
++          dispatch_direct_input(client, event->topic, (size_t)event->topic_len,
++                                (const uint8_t *)event->data,
++                                (size_t)event->data_len, event->retain)) {
++        goto done;
++      }
+       message->topic = strndup(event->topic, (size_t)event->topic_len);
+       message->data = malloc((size_t)event->total_data_len + 1);
+       message->total = (size_t)event->total_data_len;
++      message->retained = event->retain;
+     }
+     size_t offset = (size_t)event->current_data_offset;
+     size_t chunk = (size_t)event->data_len;
+     if (message->rejected || message->topic == NULL || message->data == NULL ||
++        (chunk > 0 && event->data == NULL) ||
+         offset != message->received || chunk > message->total - offset) {
+       reset_message(message);
+       message->rejected = true;
+@@ -505,6 +581,12 @@
+     message->received = offset + chunk;
+     if (message->received == message->total) {
+       message->data[message->total] = '\0';
++      if (dispatch_direct_input(client, message->topic, strlen(message->topic),
++                                message->data, message->total,
++                                message->retained)) {
++        reset_message(message);
++        goto done;
++      }
+       pu_command_t incoming = {.type = PU_COMMAND_MQTT_MESSAGE,
+                                .payload = (char *)message->data,
+                                .payload_length = message->total,
+--- a/src/pu_platform.c
++++ b/src/pu_platform.c
+@@ -179,6 +179,11 @@
+     return err;
+   }
+   client->wifi_started_here = true;
++  if (client->config.wifi_disable_power_save &&
++      (err = esp_wifi_set_ps(WIFI_PS_NONE)) != ESP_OK) {
++    xEventGroupSetBits(client->events, PU_EVENT_WIFI_DONE);
++    return err;
++  }
+   if (xTaskCreate(wifi_worker, "pu_wifi", 4096, client, 4,
+                   &client->wifi_task) != pdPASS) {
+     xEventGroupSetBits(client->events, PU_EVENT_WIFI_DONE);
+--- a/src/pu_schema.c
++++ b/src/pu_schema.c
+@@ -312,6 +312,7 @@
+     } else {
+       old = client->schema;
+       client->schema = replacement;
++      pu_mqtt_set_direct_input(client);
+     }
+     replacement = NULL;
+   }

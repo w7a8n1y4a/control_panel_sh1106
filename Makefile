@@ -20,7 +20,9 @@ endif
 
 PROJECT := $(CURDIR)/build/$(TARGET)/project
 SDK_STAGE := $(PROJECT)/pepeunit_esp_idf_client
+SDK_ARCHIVE := $(PROJECT)/pepeunit_esp_idf_client.tar
 DIST := $(CURDIR)/dist
+HOST_TESTS := $(CURDIR)/build/host-tests
 ARTIFACT := control-panel-sh1106-$(TARGET)
 DOCKER := docker run --rm --user $(shell id -u):$(shell id -g) --env HOME=/tmp
 IDF := $(DOCKER) --mount "type=bind,source=$(PROJECT),target=/project" \
@@ -36,17 +38,26 @@ MERGE := $(DOCKER) --mount "type=bind,source=$(CURDIR),target=/project,readonly"
          --mount "type=bind,source=$(abspath $(DIST)),target=/output" \
          --workdir /project $(ESP32_IMAGE) python -m esptool --chip esp8266
 
-.PHONY: sdk build ota release provision targets prepare
+.PHONY: sdk build ota release provision targets prepare test
 
 targets:
 	@printf '%s\n' $(TARGETS)
 
+test:
+	mkdir -p "$(HOST_TESTS)"
+	$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -Icommon tests/panel_frame_test.c common/panel_frame.c -o "$(HOST_TESTS)/frames"
+	$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -Icommon tests/panel_playout_test.c common/panel_frame.c -o "$(HOST_TESTS)/playout"
+	$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -Icommon tests/panel_driver_test.c common/panel_encoder.c common/sh1106.c -o "$(HOST_TESTS)/driver"
+	"$(HOST_TESTS)/frames"
+	"$(HOST_TESTS)/playout"
+	"$(HOST_TESTS)/driver"
+
 sdk:
-	@if [ ! -f "$(SDK_DIR)/include/pu_client.h" ]; then \
+	@if [ ! -d "$(SDK_DIR)/.git" ] && [ ! -f "$(SDK_DIR)/.git" ]; then \
 	  mkdir -p "$(dir $(SDK_DIR))" && \
-	  git clone --no-checkout "$(SDK_URL)" "$(SDK_DIR)" && \
-	  git -C "$(SDK_DIR)" checkout --detach "$(SDK_COMMIT)"; \
+	  git clone --no-checkout "$(SDK_URL)" "$(SDK_DIR)"; \
 	fi
+	@git -C "$(SDK_DIR)" cat-file -e "$(SDK_COMMIT)^{commit}"
 
 ifeq ($(TARGET),esp8266)
 ENV_OFFSET := 0x11000
@@ -67,12 +78,17 @@ ENV_OFFSET := 0x1C000
 ENV_BYTES := 16384
 
 prepare: sdk
-	mkdir -p "$(SDK_STAGE)"
+	mkdir -p "$(PROJECT)"
 	cp CMakeLists.txt sdkconfig.defaults partitions.csv "$(PROJECT)/"
 	cp -R main common "$(PROJECT)/"
-	cp -R "$(SDK_DIR)/CMakeLists.txt" "$(SDK_DIR)/Kconfig" "$(SDK_DIR)/idf_component.yml" \
-	  "$(SDK_DIR)/include" "$(SDK_DIR)/src" "$(SDK_STAGE)/"
+	git -C "$(SDK_DIR)" archive --format=tar --output="$(SDK_ARCHIVE)" "$(SDK_COMMIT)" \
+	  CMakeLists.txt Kconfig idf_component.yml include src
+	rm -rf "$(SDK_STAGE)"
+	mkdir -p "$(SDK_STAGE)"
+	tar -xf "$(SDK_ARCHIVE)" -C "$(SDK_STAGE)"
+	rm -f "$(SDK_ARCHIVE)"
 	patch --batch --forward --quiet -p1 -d "$(SDK_STAGE)" < patches/esp-idf-client-merged-ota.patch
+	patch --batch --forward --quiet -p1 -d "$(SDK_STAGE)" < patches/esp-idf-client-direct-input.patch
 
 build: prepare
 	$(IDF) build

@@ -32,7 +32,7 @@ Contract version | v1
 
 ## Work algorithm
 
-The panel receives monochrome keyframes and deltas on `frame_stream`. Pixels are page-major with one byte per vertical group of eight pixels. After startup, reconnect, or a sequence gap, the panel waits for the next keyframe.
+The panel receives independent PUF2 frames on `frame_stream`. Pixels are page-major with one byte per vertical group of eight pixels. A frame carries its dimensions, sequence, and nominal frame rate. The panel can display the next valid frame immediately after a gap. PUF2 decoding runs on a separate receive path from service commands.
 
 The optional encoder publishes `Right` and `Left` on rotation. Its button publishes `One`, `Double`, or `Long` according to the configured timing. Events use plain UTF-8 text.
 
@@ -50,7 +50,7 @@ To control frame dimensions, GPIO, or input timings after installation, save the
    ```
 
    Substitute the board's serial port for `PORT` and the chip name for `CHIP`. On ESP8266 write `.env` at `0x11000`.
-4. Check that the Unit comes online. Link a frame source to `frame_stream`; link `encoder_action` to a receiver if an encoder is connected.
+4. Check that the Unit comes online. Link a PUF2 frame source to `frame_stream` and match its frame size to the display. Link `encoder_action` to a receiver if an encoder is connected.
 
 A pin value of `-1` selects the GPIO in the table. Pin numbers are GPIO numbers, including on boards whose labels use a different numbering scheme.
 
@@ -236,7 +236,7 @@ A pin value of `-1` selects the GPIO in the table. Pin numbers are GPIO numbers,
     "codec": "raw",
     "qos": 0,
     "max_bytes": 1042,
-    "description": "A monochrome frame-stream packet containing a keyframe or a delta.",
+    "description": "Independent PUF2 monochrome frame, packed or run-length encoded.",
     "optional": false,
     "nullable": false
   },

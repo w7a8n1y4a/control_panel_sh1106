@@ -20,6 +20,7 @@
 #include "panel_encoder.h"
 #include "panel_frame.h"
 #include "panel_pins.h"
+#include "panel_playout.h"
 #include "provision.h"
 #include "pu_client.h"
 #include "sh1106.h"
@@ -27,6 +28,7 @@
 #define PANEL_COMPONENT "control_panel"
 #define RETRY_DISPLAY_MS UINT32_C(2500)
 #define I2C_TIMEOUT_MS 150
+#define STREAM_REPORT_MS UINT32_C(10000)
 
 typedef struct {
     panel_pins_t pins;
@@ -46,11 +48,12 @@ typedef struct {
     QueueHandle_t actions;
     SemaphoreHandle_t frame_lock;
     atomic_bool settings_changed;
+    atomic_uint busy_frames;
 
-    panel_frame_t frame;
+    panel_frame_queue_t frames;
+    panel_input_stats_t input_stats;
     uint16_t receive_width;
     uint16_t receive_height;
-    bool dirty;
     bool repaint;
     uint8_t draw_pixels[PANEL_FRAME_MAX_BYTES];
     i2c_master_bus_handle_t bus;
@@ -338,60 +341,77 @@ static void reset_frame(panel_app_t *app, uint16_t width, uint16_t height)
     xSemaphoreTake(app->frame_lock, portMAX_DELAY);
     app->receive_width = width;
     app->receive_height = height;
-    panel_frame_invalidate(&app->frame);
-    app->dirty = false;
+    panel_frame_invalidate(&app->frames.frames[app->frames.newest]);
+    app->frames.pending = 0;
     xSemaphoreGive(app->frame_lock);
 }
 
 static void on_config_reloaded(pu_client_t *client, bool env, bool topics, void *context)
 {
     (void)client;
+    (void)topics;
     panel_app_t *app = context;
-    if (topics) {
-        xSemaphoreTake(app->frame_lock, portMAX_DELAY);
-        panel_frame_invalidate(&app->frame);
-        app->dirty = false;
-        xSemaphoreGive(app->frame_lock);
-    }
     if (env) {
         atomic_store(&app->settings_changed, true);
+        xTaskNotifyGive(app->task);
     }
-    xTaskNotifyGive(app->task);
 }
 
 static void on_input(pu_client_t *client, const char *key, const char *topic,
                      const uint8_t *payload, size_t length, void *context)
 {
     (void)client;
+    (void)key;
     (void)topic;
-    if (strcmp(key, "frame_stream") != 0) {
+    panel_app_t *app = context;
+    if (xSemaphoreTake(app->frame_lock, 0) != pdTRUE) {
+        atomic_fetch_add_explicit(&app->busy_frames, 1, memory_order_relaxed);
         return;
     }
-    panel_app_t *app = context;
-    xSemaphoreTake(app->frame_lock, portMAX_DELAY);
-    const bool accepted = app->receive_width &&
-        panel_frame_receive(&app->frame, app->receive_width, app->receive_height, payload, length);
-    if (accepted) {
-        app->dirty = true;
-    }
+    const bool accepted = panel_frame_queue_receive(
+        &app->frames, &app->input_stats, app->receive_width, app->receive_height,
+        payload, length, (uint64_t)esp_timer_get_time());
     xSemaphoreGive(app->frame_lock);
     if (accepted) {
         xTaskNotifyGive(app->task);
     }
 }
 
-static bool next_frame(panel_app_t *app, const sh1106_t *display,
-                       sh1106_span_t spans[SH1106_MAX_PAGES])
+static bool next_frame(panel_app_t *app, const sh1106_t *display, panel_playout_t *playout,
+                       sh1106_span_t spans[SH1106_MAX_PAGES], uint32_t *wait_us)
 {
     xSemaphoreTake(app->frame_lock, portMAX_DELAY);
-    const bool ready = app->dirty;
+    const uint64_t now = (uint64_t)esp_timer_get_time();
+    const unsigned slot = panel_frame_queue_oldest(&app->frames);
+    const panel_frame_t *frame = &app->frames.frames[slot];
+    *wait_us = app->frames.pending ? panel_playout_wait(
+        playout, frame, app->frames.received_at[slot], now) : 0;
+    const bool ready = app->frames.pending && *wait_us == 0;
     if (ready) {
-        sh1106_stage(display, app->draw_pixels, app->frame.pixels, app->repaint, spans);
+        sh1106_stage(display, app->draw_pixels, frame->pixels, app->repaint, spans);
+        panel_playout_start(playout, frame, now);
         app->repaint = false;
-        app->dirty = false;
+        --app->frames.pending;
     }
     xSemaphoreGive(app->frame_lock);
     return ready;
+}
+
+static void report_stream(panel_app_t *app, panel_output_stats_t *output)
+{
+    xSemaphoreTake(app->frame_lock, portMAX_DELAY);
+    const panel_input_stats_t input = app->input_stats;
+    app->input_stats = (panel_input_stats_t){0};
+    xSemaphoreGive(app->frame_lock);
+    const unsigned busy = atomic_exchange_explicit(&app->busy_frames, 0, memory_order_relaxed);
+    if (input.accepted || input.rejected || busy || output->painted || output->failed) {
+        panel_log(app->client, PU_LOG_DEBUG,
+                  "Stream accepted=%u rejected=%u busy=%u skipped=%u replaced=%u gap=%ums",
+                  input.accepted, input.rejected, busy, input.skipped, input.replaced, input.max_gap_ms);
+        panel_log(app->client, PU_LOG_DEBUG, "Display painted=%u unchanged=%u failed=%u max=%uus",
+                  output->painted, output->unchanged, output->failed, output->max_draw_us);
+    }
+    *output = (panel_output_stats_t){0};
 }
 
 static bool transport_mode_changed(const panel_app_t *app)
@@ -459,7 +479,10 @@ static void apply_settings(panel_app_t *app, panel_settings_t *current, uint32_t
 static void run_panel(panel_app_t *app)
 {
     panel_settings_t config = {0};
+    panel_playout_t playout = {0};
+    panel_output_stats_t output = {0};
     uint32_t next_display = 0;
+    uint32_t next_report = now_ms() + STREAM_REPORT_MS;
     bool was_connected = false;
     bool ota_confirmed = false;
     for (;;) {
@@ -471,12 +494,15 @@ static void run_panel(panel_app_t *app)
             apply_settings(app, &config, &next_display);
         }
         const uint32_t now = now_ms();
-        const bool connected = pu_client_is_connected(app->client);
-        if (was_connected && !connected) {
+        const pu_connection_state_t connection = pu_client_connection_state(app->client);
+        const bool connected = connection == PU_CONNECTION_CONNECTED;
+        if (was_connected && connection == PU_CONNECTION_DISCONNECTED) {
             reset_frame(app, config.width, config.height);
             xQueueReset(app->actions);
+            playout = (panel_playout_t){0};
+            was_connected = false;
         }
-        was_connected = connected;
+        was_connected |= connected;
         scan_encoder(app);
         if (!app->display && config.width && (int32_t)(now - next_display) >= 0) {
             next_display = now + RETRY_DISPLAY_MS;
@@ -484,17 +510,31 @@ static void run_panel(panel_app_t *app)
                 panel_log(app->client, PU_LOG_WARNING, "Display connection recovered");
             }
         }
+        uint32_t wait_us = 0;
         if (app->display) {
             const sh1106_t driver = display_driver(app, &config);
             sh1106_span_t spans[SH1106_MAX_PAGES];
-            if (next_frame(app, &driver, spans)) {
-                if (!sh1106_render(&driver, app->draw_pixels, spans)) {
+            if (next_frame(app, &driver, &playout, spans, &wait_us)) {
+                const bool changed = panel_display_changed(spans, driver.height);
+                const int64_t started = esp_timer_get_time();
+                if (!changed) {
+                    ++output.unchanged;
+                } else if (sh1106_render(&driver, app->draw_pixels, spans)) {
+                    ++output.painted;
+                } else {
+                    ++output.failed;
                     panel_log(app->client, PU_LOG_ERROR, "I2C transfer failed; retrying display");
                     display_stop(app);
                     next_display = now_ms() + RETRY_DISPLAY_MS;
                     xSemaphoreTake(app->frame_lock, portMAX_DELAY);
-                    app->dirty = app->frame.initialized;
+                    if (!app->frames.pending && app->frames.frames[app->frames.newest].initialized) {
+                        app->frames.pending = 1;
+                    }
                     xSemaphoreGive(app->frame_lock);
+                }
+                const unsigned elapsed = (unsigned)(esp_timer_get_time() - started);
+                if (elapsed > output.max_draw_us) {
+                    output.max_draw_us = elapsed;
                 }
             }
         }
@@ -509,7 +549,12 @@ static void run_panel(panel_app_t *app)
             }
             ota_confirmed = true;
         }
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+        if ((int32_t)(now - next_report) >= 0) {
+            report_stream(app, &output);
+            next_report = now + STREAM_REPORT_MS;
+        }
+        const uint32_t wait_ms = wait_us > 0 && wait_us < 10000 ? (wait_us + 999u) / 1000u : 10;
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
     }
 }
 
@@ -538,19 +583,23 @@ void app_main(void)
         return;
     }
     atomic_init(&app.settings_changed, true);
+    atomic_init(&app.busy_frames, 0);
     pu_client_config_t sdk = PU_CLIENT_CONFIG_DEFAULT();
     sdk.nvs_partition = PANEL_NVS_PARTITION;
     sdk.nvs_namespace = PANEL_NVS_NAMESPACE;
     sdk.env_key = PANEL_ENV_KEY;
     sdk.env_max_bytes = PANEL_ENV_MAX_BYTES;
     sdk.manage_wifi = true;
+    sdk.wifi_disable_power_save = true;
     sdk.allow_plain_http = app.boot.allow_http;
     sdk.mqtt_tls = app.boot.mqtt_tls;
     sdk.skip_same_version = false;
     sdk.mqtt_max_message_bytes = 4096;
     sdk.command_queue_length = 8;
+    sdk.direct_input_key = "frame_stream";
+    sdk.on_direct_input = on_input;
     sdk.callbacks = (pu_callbacks_t){
-        .on_input = on_input, .on_config_reloaded = on_config_reloaded, .context = &app,
+        .on_config_reloaded = on_config_reloaded, .context = &app,
     };
     err = pu_client_create(&sdk, &app.client);
     if (err == ESP_OK) {

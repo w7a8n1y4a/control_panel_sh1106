@@ -381,6 +381,13 @@ A pin value of `-1` selects the GPIO in the table. Pin numbers are GPIO numbers,
     ],
     "max_bytes": 6,
     "description": "A short, double, or long press, or one detent of rotation.",
+    "examples": {
+      "Single click": "One",
+      "Double-click": "Double",
+      "Long press": "Long",
+      "Turn right": "Right",
+      "Turn left": "Left"
+    },
     "optional": false,
     "nullable": false,
     "routing": "broadcast"

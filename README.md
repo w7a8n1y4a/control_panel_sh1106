@@ -42,10 +42,13 @@ To control frame dimensions, GPIO, or input timings after installation, save the
 
 1. Create a Control Panel SH1106 Unit in Pepeunit. Under **Version**, select the tag and the release asset named `control-panel-sh1106-CHIP.bin` for the board's chip.
 2. Set `PUC_WIFI_SSID` and `PUC_WIFI_PASS` in **Environment variables**. Leave the password empty for an open network. Match the GPIO settings to the wiring. Set `FF_ENCODER_ENABLE=false` for a display without an encoder.
-3. Download the firmware and `.env` from **Installation**. Connect the board over USB and write both files. [Install esptool](https://docs.espressif.com/projects/esptool/en/latest/esp32/installation.html).
+3. Download the firmware and `.env` from **Installation**. Connect the board over USB. Erase its flash, then write both files. [Install esptool](https://docs.espressif.com/projects/esptool/en/latest/esp32/installation.html).
+
+   The erase step deletes all existing data on the board's flash. For ESP32-S31, use esptool 5.3.0 or later. [esptool 5.3.0 release notes](https://github.com/espressif/esptool/releases/tag/v5.3.0).
 
    ```sh
-   esptool --port PORT --after no-reset write-flash 0x0 control-panel-sh1106-CHIP.bin
+   esptool --port PORT --after no-reset erase-flash &&
+   esptool --port PORT --after no-reset write-flash 0x0 control-panel-sh1106-CHIP.bin &&
    esptool --port PORT write-flash 0x1C000 .env
    ```
 

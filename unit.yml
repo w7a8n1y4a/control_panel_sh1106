@@ -38,8 +38,9 @@ docs:
     The optional encoder publishes `Right` and `Left` on rotation. Its button publishes `One`, `Double`, or `Long` according to the configured timing. Events use plain UTF-8 text.
 
     To control frame dimensions, GPIO, or input timings after installation, save the environment in Pepeunit and send an environment update. The same release asset is used for firmware updates.
+  schema:
+    link: https://minio.pepemoss.com/public-data/schema/control_panel_sh1106_esp32s3_zero.png
   images:
-    ESP32-S3 Zero wiring: https://minio.pepemoss.com/public-data/schema/control_panel_sh1106_esp32s3_zero.png
     ESP32-C3 Super Mini wiring: https://minio.pepemoss.com/public-data/schema/control_panel_sh1106_esp32c3_super_mini.png
     ESP8266 Wemos D1 Mini wiring: https://minio.pepemoss.com/public-data/schema/control_panel_sh1106_esp8266_wemos_d1_mini.png
   models:
